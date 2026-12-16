@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C'est pas sorcier — récepteur Cast</title>
+<script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;background:#000;color:#f2f5fa;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+  #app{position:fixed;inset:0;display:flex;flex-direction:column;background:radial-gradient(120% 140% at 50% 0%,#16243d 0%,#080c15 72%)}
+  header{position:absolute;top:0;left:0;right:0;z-index:5;display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:3vh 4vw 6vh;background:linear-gradient(to bottom,rgba(0,0,0,.8),rgba(0,0,0,0));pointer-events:none}
+  #title{font-size:2.1vw;font-weight:800;line-height:1.2;max-width:78%;text-shadow:0 2px 10px rgba(0,0,0,.8);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  #status{font-size:1.25vw;color:#ffc53d;font-weight:700;white-space:nowrap;text-shadow:0 2px 8px rgba(0,0,0,.8)}
+  #stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+  #player{width:100%;height:100%;border:0}
+  #player iframe{width:100%;height:100%;border:0;display:block}
+  #idle{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;text-align:center;padding:0 6vw;background:radial-gradient(120% 140% at 50% 0%,#16243d 0%,#080c15 72%)}
+  #idle .logo{font-size:4.6vw;font-weight:800;letter-spacing:.01em}
+  #idle .logo b{color:#ffc53d}
+  #idle p{margin:0;font-size:1.8vw;color:#9fb0c8}
+  #controls{position:absolute;left:0;right:0;bottom:0;z-index:6;display:flex;align-items:center;justify-content:center;gap:2.4vw;padding:4vh 4vw 3.2vh;background:linear-gradient(to top,rgba(0,0,0,.88),rgba(0,0,0,0));transition:opacity .25s}
+  #controls.hidden{opacity:0;pointer-events:none}
+  .ctl{width:5.2vw;height:5.2vw;min-width:46px;min-height:46px;border-radius:50%;border:2px solid rgba(255,255,255,.35);background:rgba(20,30,50,.72);color:#fff;font-size:2vw;font-weight:800;display:grid;place-items:center;cursor:pointer}
+  .ctl.play{width:6.6vw;height:6.6vw;min-width:58px;min-height:58px;background:#ffc53d;color:#1a1405;border-color:#ffc53d;font-size:2.6vw}
+  .ctl:focus{outline:3px solid #ffc53d;outline-offset:3px}
+  #bar{position:absolute;left:4vw;right:4vw;bottom:1.4vh;height:.6vh;border-radius:999px;background:rgba(255,255,255,.22);z-index:7;overflow:hidden}
+  #bar-fill{height:100%;width:0;background:#ffc53d;transition:width .4s linear}
+  #error{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:0 8vw;font-size:2vw;color:#ffb4b4;background:rgba(0,0,0,.85);z-index:10}
+  video.castMediaElement{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div id="title">C'est pas sorcier</div>
+    <div id="status">En attente</div>
+  </header>
+  <div id="stage">
+    <div id="player"></div>
+    <div id="idle">
+      <div class="logo">C'est pas <b>sorcier</b></div>
+      <p id="idle-msg">Choisissez un épisode sur votre téléphone.</p>
+    </div>
+    <div id="error"></div>
+  </div>
+  <div id="bar"><div id="bar-fill"></div></div>
+  <div id="controls" class="hidden">
+    <button class="ctl" id="btn-back" type="button" aria-label="Reculer de 10 secondes">−10</button>
+    <button class="ctl play" id="btn-play" type="button" aria-label="Lecture ou pause">▶</button>
+    <button class="ctl" id="btn-fwd" type="button" aria-label="Avancer de 10 secondes">+10</button>
+  </div>
+  <!-- Élément média requis par le Cast Receiver SDK (CAF). La lecture réelle passe par l'iframe YouTube. -->
+  <video class="castMediaElement" id="castMediaElement" muted playsinline></video>
+</div>
+<script>
+var NS = "urn:x-cast:fr.cest-pas-sorcier";
+var yt = null;
+var ytReady = false;
+var pending = null;
+var currentVideoId = null;
+var currentTitle = "";
+var lastSenderId = null;
+var controlsTimer = null;
+var progressTimer = null;
+
+function $(id){ return document.getElementById(id); }
+
+function setStatus(text){ $("status").textContent = text; }
+function showError(text){
+  $("error").textContent = text;
+  $("error").style.display = text ? "flex" : "none";
+}
+function idle(visible, msg){
+  $("idle").style.display = visible ? "flex" : "none";
+  if (msg) $("idle-msg").textContent = msg;
+  $("controls").classList.toggle("hidden", visible);
+  $("bar").style.display = visible ? "none" : "block";
+}
+function showControls(){
+  if (!currentVideoId) return;
+  $("controls").classList.remove("hidden");
+  clearTimeout(controlsTimer);
+  controlsTimer = setTimeout(function(){ $("controls").classList.add("hidden"); }, 5000);
+}
+function fmt(sec){
+  sec = Math.max(0, Math.floor(sec || 0));
+  var m = Math.floor(sec / 60), s = sec % 60;
+  return m + ":" + (s < 10 ? "0" : "") + s;
+}
+
+function loadYouTubeApi(){
+  var tag = document.createElement("script");
+  tag.src = "https://www.youtube.com/iframe_api";
+  tag.onerror = function(){
+    showError("Impossible de charger le lecteur YouTube sur cet appareil.");
+    setStatus("Erreur");
+  };
+  document.head.appendChild(tag);
+}
+
+window.onYouTubeIframeAPIReady = function(){
+  ytReady = true;
+  yt = new YT.Player("player", {
+    width: "100%",
+    height: "100%",
+    host: "https://www.youtube-nocookie.com",
+    playerVars: {
+      autoplay: 1,
+      controls: 0,
+      rel: 0,
+      modestbranding: 1,
+      playsinline: 1,
+      iv_load_policy: 3,
+      fs: 0
+    },
+    events: {
+      onReady: function(){
+        if (pending) playVideo(pending.videoId, pending.title);
+      },
+      onStateChange: function(ev){
+        var state = ev.data;
+        if (state === YT.PlayerState.PLAYING){
+          setStatus("Lecture en cours");
+          $("btn-play").textContent = "❚❚";
+          showControls();
+        } else if (state === YT.PlayerState.PAUSED){
+          setStatus("En pause");
+          $("btn-play").textContent = "▶";
+          showControls();
+        } else if (state === YT.PlayerState.BUFFERING){
+          setStatus("Chargement…");
+        } else if (state === YT.PlayerState.ENDED){
+          setStatus("Terminé");
+          $("btn-play").textContent = "▶";
+          showControls();
+        }
+        sendState();
+      },
+      onError: function(ev){
+        setStatus("Erreur de lecture");
+        showError("Cette vidéo ne peut pas être lue sur la TV (code " + (ev && ev.data) + "). Choisissez un autre épisode.");
+      }
+    }
+  });
+};
+
+function playVideo(videoId, title){
+  if (!videoId) return;
+  pending = {videoId: videoId, title: title || ""};
+  currentVideoId = videoId;
+  currentTitle = title || "C'est pas sorcier";
+  $("title").textContent = currentTitle;
+  showError("");
+  idle(false);
+  if (!ytReady || !yt) return;
+  showControls();
+  $("bar-fill").style.width = "0%";
+  try {
+    yt.loadVideoById(videoId);
+    yt.playVideo();
+  } catch(e){
+    showError("La lecture a échoué. Choisissez un autre épisode.");
+  }
+}
+
+function togglePlay(){
+  if (!yt || !ytReady || !currentVideoId) return;
+  try {
+    var state = yt.getPlayerState();
+    if (state === YT.PlayerState.PLAYING) yt.pauseVideo();
+    else yt.playVideo();
+  } catch(e){}
+}
+function seekBy(delta){
+  if (!yt || !ytReady || !currentVideoId) return;
+  try {
+    var t = yt.getCurrentTime() || 0;
+    var d = yt.getDuration() || 0;
+    var next = Math.max(0, Math.min(d, t + delta));
+    yt.seekTo(next, true);
+    showControls();
+  } catch(e){}
+}
+function sendState(){
+  if (!receiverBus) return;
+  try {
+    var payload = {
+      type: "state",
+      videoId: currentVideoId,
+      title: currentTitle,
+      state: (yt && ytReady && typeof yt.getPlayerState === "function") ? yt.getPlayerState() : null,
+      time: (yt && ytReady && typeof yt.getCurrentTime === "function") ? yt.getCurrentTime() : 0,
+      duration: (yt && ytReady && typeof yt.getDuration === "function") ? yt.getDuration() : 0
+    };
+    if (lastSenderId) receiverBus.send(lastSenderId, payload);
+    else receiverBus.broadcast(payload);
+  } catch(e){}
+}
+
+$("btn-play").onclick = togglePlay;
+$("btn-back").onclick = function(){ seekBy(-10); };
+$("btn-fwd").onclick = function(){ seekBy(10); };
+
+document.addEventListener("keydown", function(ev){
+  if (!currentVideoId) return;
+  if (ev.key === " " || ev.key === "Enter" || ev.key === "MediaPlayPause"){
+    ev.preventDefault();
+    togglePlay();
+  } else if (ev.key === "ArrowLeft"){ ev.preventDefault(); seekBy(-10); }
+  else if (ev.key === "ArrowRight"){ ev.preventDefault(); seekBy(10); }
+  else if (ev.key === "ArrowUp" || ev.key === "ArrowDown"){ showControls(); }
+});
+document.addEventListener("mousemove", showControls);
+
+progressTimer = setInterval(function(){
+  if (!yt || !ytReady || !currentVideoId) return;
+  try {
+    var t = yt.getCurrentTime() || 0;
+    var d = yt.getDuration() || 0;
+    if (d > 0) $("bar-fill").style.width = Math.min(100, (t / d) * 100) + "%";
+  } catch(e){}
+}, 1000);
+
+/* ---------- Réception Cast (CAF) ---------- */
+var context = null;
+var receiverBus = null;
+if (window.cast && cast.framework && cast.framework.CastReceiverContext){
+  context = cast.framework.CastReceiverContext.getInstance();
+  context.addCustomMessageListener(NS, function(ev){
+    lastSenderId = ev.senderId || lastSenderId;
+    var d = ev.data;
+    if (typeof d === "string"){
+      try { d = JSON.parse(d); } catch(e){ return; }
+    }
+    if (!d || !d.type) return;
+    if (d.type === "load"){
+      playVideo(d.videoId, d.title);
+      sendState();
+    } else if (d.type === "toggle"){ togglePlay(); }
+    else if (d.type === "seek"){ seekBy(Number(d.delta) || 0); }
+    else if (d.type === "requestState"){ sendState(); }
+  });
+  try {
+    var options = new cast.framework.CastReceiverOptions();
+    options.customNamespaces = {};
+    options.customNamespaces[NS] = cast.framework.system.MessageType.JSON;
+    context.start(options);
+    try { context.setApplicationState("C'est pas sorcier"); } catch(e){}
+  } catch(e){
+    // Si le démarrage échoue (ancien SDK), on tente le démarrage simple.
+    try { context.start(); } catch(e2){}
+  }
+}
+
+loadYouTubeApi();
+</script>
+</body>
+</html>
